@@ -1,0 +1,102 @@
+# Citadel: one-command deployment.
+#
+#   cp .env.example .env        # then set the secrets
+#   docker compose up -d --build
+#
+# Ollama runs natively on the GPU host by default (Windows/macOS: install the Ollama app; Linux:
+# install it natively or start the bundled service with `--profile ollama`).
+# More API replicas:  docker compose up -d --scale api=3
+
+x-backend: &backend
+  build: ./backend
+  image: citadel-backend:1.0.0
+  env_file: .env
+  environment:
+    CITADEL_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-citadel}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-citadel}
+    CITADEL_DATA_DIR: /data
+  volumes:
+    - citadel-data:/data
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-citadel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-citadel}
+    command: ["postgres", "-c", "max_connections=400", "-c", "shared_buffers=512MB", "-c", "effective_cache_size=2GB"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  migrate:
+    <<: *backend
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *backend
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "${API_WORKERS:-2}", "--proxy-headers", "--forwarded-allow-ips=*"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+
+  worker:
+    <<: *backend
+    command: ["python", "-m", "app.worker.main"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    stop_grace_period: 90s
+
+  web:
+    build: ./frontend
+    image: citadel-web:1.0.0
+    ports:
+      - "${HTTP_PORT:-80}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Linux hosts with the NVIDIA container toolkit can run the model in Docker instead of natively:
+  #   docker compose --profile ollama up -d   and set CITADEL_OLLAMA_URL=http://ollama:11434
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["ollama"]
+    environment:
+      OLLAMA_FLASH_ATTENTION: "1"
+      OLLAMA_KV_CACHE_TYPE: q8_0
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_KEEP_ALIVE: 30m
+    volumes:
+      - ollama-models:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  citadel-data:
+  ollama-models:
