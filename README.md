@@ -78,7 +78,7 @@ code), judges, help requests and messages, all through the public API.
 
 ## Tests
 
-`backend/tests` holds 50 tests that run against a real PostgreSQL database built by the real
+`backend/tests` holds 51 tests that run against a real PostgreSQL database built by the real
 migrations. They cover the full event lifecycle through the HTTP API and the real worker code:
 registration races, help-desk quota races, the deadline freeze, evaluation, judging, normalization,
 publication, CSRF, lockout, role and event isolation, webhook signatures, the job queue's
