@@ -248,7 +248,11 @@ async def _baseline_check(session: AsyncSession, event: Event, team: Team, mirro
 
 async def handle_repo_health(job: ClaimedJob, ctx: WorkerContext) -> dict[str, Any]:
     team_id = uuid.UUID(job.payload["team_id"])
-    sha = gitops.validate_sha(job.payload["sha"])
+    # The job is debounced: pushes that arrive while it is queued reuse it, so the payload holds the
+    # first push of the burst. Always check the newest head.
+    async with sessionmaker()() as session:
+        head = (await session.execute(select(Team.repo_head_sha).where(Team.id == team_id))).scalar_one_or_none()
+    sha = gitops.validate_sha(head or job.payload["sha"])
     mirror = gitops.mirror_path(team_id)
     if not (mirror / "HEAD").exists() or not await gitops.has_commit(mirror, sha):
         return {"skipped": "commit not available locally"}

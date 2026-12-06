@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,7 +10,7 @@ from sqlalchemy import select
 
 from app.db import sessionmaker
 from app.evaluation.pipeline import FeatureSpec, ProblemSpec, evaluate
-from app.models import IntegrityFlag
+from app.models import Evaluation, IntegrityFlag, Team
 from tests.conftest import Client, FakeLLM, commit_files, git, make_repo, ok, register
 from tests.test_evaluation import TODO_APP, _input, _snapshot_of
 from tests.test_event_lifecycle import drain
@@ -83,3 +84,36 @@ async def test_baseline_flags_prebuilt_code_without_backdating_noise(admin: Clie
     assert not any(kind == "backdated_commits" and team == honest_id for kind, team in kinds), kinds
     honest_kinds = {kind for kind, team in kinds if team == honest_id}
     assert honest_kinds <= {"outside_contributor"}, honest_kinds  # test commits use a non-member identity
+
+
+async def test_debounced_health_check_uses_latest_push(admin: Client, tmp_path: Path) -> None:
+    """Two pushes inside the 45-second debounce window share one queued health job. It must check
+    the newest commit, not the one that created the job; otherwise repo health stays stale and the
+    checkpoint evaluation never starts (seen with every team of the demo event)."""
+    start = datetime.now(UTC) - timedelta(hours=1)
+    eid = ok(await admin.post("/api/events", {"name": "Debounce Check", "hack_starts_at": start.isoformat(), "hack_ends_at": (start + timedelta(hours=24)).isoformat()}))["id"]
+    org = f"/api/events/{eid}/org"
+    ok(await admin.post(f"{org}/transition", {"to": "registration"}))
+    token = next(i["token"] for i in ok(await admin.get(f"{org}/invites"))["invites"] if i["role"] == "participant")
+    repo = make_repo({"README.md": "# burst\n"}, root=tmp_path)
+    leader = await register("burst@x.test", "Burst Lead")
+    ok(await leader.post(f"/api/invites/{token}/accept"))
+    ok(await leader.post(f"/api/events/{eid}/p/teams", {"name": "Burst"}))
+    ok(await leader.post(f"/api/events/{eid}/p/team/repo", {"url": str(repo)}))
+    ok(await admin.post(f"{org}/transition", {"to": "live"}))
+    await drain()  # first sync queues the debounced health job for the README-only commit
+
+    commit_files(repo, {"app.py": "\n".join(f"def handler_{i}(request):\n    return {{'ok': {i}}}\n" for i in range(20))}, "real code")
+    team_id = ok(await admin.get(f"{org}/teams"))["teams"][0]["id"]
+    ok(await admin.post(f"{org}/teams/{team_id}/sync"))
+    await drain()  # second push inside the window: the queued job is reused
+    await drain(fast_forward=True)
+
+    async with sessionmaker()() as session:
+        team = await session.get(Team, uuid.UUID(team_id))
+        assert team is not None
+        checkpoints = (await session.execute(select(Evaluation).where(Evaluation.team_id == team.id, Evaluation.kind == "checkpoint"))).scalars().all()
+    assert team.repo_health is not None
+    assert team.repo_health["sha"] == team.repo_head_sha
+    assert team.repo_health["code_lines"] >= 30
+    assert [c.sha for c in checkpoints] == [team.repo_head_sha]
